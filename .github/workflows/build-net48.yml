@@ -39,8 +39,11 @@ jobs:
           $t = $t -replace '<TargetFramework>.*?</TargetFramework>', '<TargetFramework>net48</TargetFramework><LangVersion>latest</LangVersion><AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects><GenerateBindingRedirectsOutputType>true</GenerateBindingRedirectsOutputType>'
           $t = $t -replace '\s*<(PublishSingleFile|SelfContained|PublishTrimmed|PublishAot)>.*?</\1>', ''
           $t = $t -replace '\s*<PackageReference Include="NetCoreInstallChecker"[^>]*/>', ''
+          # Externals\HtmlRenderer*.dll are .NET 6 builds -> unusable on net48, use the NuGet net45 package instead
+          $t = $t -replace '(?s)\s*<Reference Include="HtmlRenderer(\.WPF)?">.*?</Reference>', ''
           $extra = @'
             <ItemGroup>
+              <PackageReference Include="HtmlRenderer.WPF" Version="1.5.0.6" />
               <PackageReference Include="PolySharp" Version="1.15.0" PrivateAssets="all" />
               <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
               <Reference Include="System.IO.Compression" />
