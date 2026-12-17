@@ -1,0 +1,285 @@
+name: Build SA Mod Manager (net48)
+
+# Put this file at .github/workflows/build-net48.yml in ANY repo of yours
+# (it checks out X-Hax/SA-Mod-Manager itself, patches it for .NET Framework 4.8,
+# builds it and uploads the result as an artifact).
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch/tag/commit of X-Hax/SA-Mod-Manager (blank = default branch)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout upstream SA Mod Manager
+        uses: actions/checkout@v4
+        with:
+          repository: X-Hax/SA-Mod-Manager
+          ref: ${{ inputs.ref }}
+          path: src
+          submodules: recursive
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Patch project for .NET Framework 4.8
+        shell: pwsh
+        run: |
+          $utf8 = [Text.UTF8Encoding]::new($true)
+
+          # ---------- 1. csproj ----------
+          $p = 'src/SA-Mod-Manager/SAModManager.csproj'
+          $t = Get-Content $p -Raw
+          $t = $t -replace '<TargetFramework>.*?</TargetFramework>', '<TargetFramework>net48</TargetFramework><LangVersion>latest</LangVersion><AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects><GenerateBindingRedirectsOutputType>true</GenerateBindingRedirectsOutputType>'
+          $t = $t -replace '\s*<(PublishSingleFile|SelfContained|PublishTrimmed|PublishAot)>.*?</\1>', ''
+          $t = $t -replace '\s*<PackageReference Include="NetCoreInstallChecker"[^>]*/>', ''
+          $extra = @'
+            <ItemGroup>
+              <PackageReference Include="PolySharp" Version="1.15.0" PrivateAssets="all" />
+              <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+              <Reference Include="System.IO.Compression" />
+              <Reference Include="System.IO.Compression.FileSystem" />
+              <Reference Include="System.Net.Http" />
+              <Reference Include="Microsoft.CSharp" />
+            </ItemGroup>
+          </Project>
+          '@
+          $t = $t -replace '</Project>', $extra
+          [IO.File]::WriteAllText($p, $t, $utf8)
+
+          # ---------- 2. source rewrites for APIs missing in net48 ----------
+          $files = Get-ChildItem src/SA-Mod-Manager -Recurse -Filter *.cs |
+                   Where-Object { $_.FullName -notmatch '[\\/](obj|bin)[\\/]' }
+          foreach ($f in $files) {
+            $c = Get-Content $f.FullName -Raw
+            $o = $c
+            $c = $c -replace '(?m)^\s*using NetCoreInstallChecker[^\r\n]*\r?\n', ''
+            $c = $c -replace '(?<![\w.])File\.Move\(', 'global::SAModManager.Net48Compat.FileMove('
+            $c = $c -replace '(?<![\w.])ZipFile\.ExtractToDirectory\(', 'global::SAModManager.Net48Compat.ZipExtractToDirectory('
+            $c = $c -replace '(?<![\w.])Path\.GetRelativePath\(', 'global::SAModManager.Net48Compat.GetRelativePath('
+            $c = $c -replace '(?<![\w.])File\.(ReadAllTextAsync|WriteAllTextAsync|ReadAllBytesAsync|WriteAllBytesAsync)\(', 'global::SAModManager.Net48Compat.$1('
+            if ($c -ne $o) { [IO.File]::WriteAllText($f.FullName, $c, $utf8) }
+          }
+
+          # ---------- 3. neutralise the .NET 10 runtime check ----------
+          $f = 'src/SA-Mod-Manager/Util.cs'
+          $t = Get-Content $f -Raw
+          $sig = 'public static async Task<bool> Net10Check()'
+          $i = $t.IndexOf($sig)
+          if ($i -ge 0) {
+            $open = $t.IndexOf('{', $i)
+            $depth = 0
+            for ($j = $open; $j -lt $t.Length; $j++) {
+              $ch = $t[$j]
+              if ($ch -eq '{') { $depth++ }
+              elseif ($ch -eq '}') { $depth--; if ($depth -eq 0) { break } }
+            }
+            $t = $t.Substring(0, $open) + '{ await Task.CompletedTask; return true; }' + $t.Substring($j + 1)
+            [IO.File]::WriteAllText($f, $t, $utf8)
+            Write-Host 'Net10Check neutralised'
+          } else {
+            Write-Host 'Net10Check signature not found (upstream changed?)'
+          }
+
+          # ---------- 4. compatibility shims ----------
+          $compat = @'
+          using System;
+          using System.Collections.Generic;
+          using System.Diagnostics;
+          using System.IO;
+          using System.IO.Compression;
+          using System.Net;
+          using System.Runtime.CompilerServices;
+          using System.Text;
+          using System.Threading;
+          using System.Threading.Tasks;
+
+          namespace SAModManager
+          {
+              internal static class Net48Compat
+              {
+                  // Win7: make sure TLS 1.2 is used for GitHub downloads/updates
+                  [ModuleInitializer]
+                  internal static void EnableTls12()
+                  {
+                      try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { }
+                  }
+
+                  // ---- static replacements (patched in by the workflow) ----
+                  public static void FileMove(string src, string dest)
+                  {
+                      System.IO.File.Move(src, dest);
+                  }
+
+                  public static void FileMove(string src, string dest, bool overwrite)
+                  {
+                      if (overwrite && System.IO.File.Exists(dest)) System.IO.File.Delete(dest);
+                      System.IO.File.Move(src, dest);
+                  }
+
+                  public static void ZipExtractToDirectory(string zip, string dest)
+                  {
+                      ZipFile.ExtractToDirectory(zip, dest);
+                  }
+
+                  public static void ZipExtractToDirectory(string zip, string dest, bool overwrite)
+                  {
+                      using (var archive = ZipFile.OpenRead(zip))
+                          archive.ExtractToDirectory(dest, overwrite);
+                  }
+
+                  public static void ExtractToDirectory(this ZipArchive archive, string dest, bool overwrite)
+                  {
+                      string root = Path.GetFullPath(dest);
+                      if (!root.EndsWith(Path.DirectorySeparatorChar.ToString())) root += Path.DirectorySeparatorChar;
+                      foreach (var entry in archive.Entries)
+                      {
+                          string full = Path.GetFullPath(Path.Combine(root, entry.FullName));
+                          if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue; // zip-slip guard
+                          if (string.IsNullOrEmpty(entry.Name)) { Directory.CreateDirectory(full); continue; }
+                          Directory.CreateDirectory(Path.GetDirectoryName(full));
+                          entry.ExtractToFile(full, overwrite);
+                      }
+                  }
+
+                  public static string GetRelativePath(string relativeTo, string path)
+                  {
+                      relativeTo = Path.GetFullPath(relativeTo);
+                      path = Path.GetFullPath(path);
+                      if (!relativeTo.EndsWith(Path.DirectorySeparatorChar.ToString())) relativeTo += Path.DirectorySeparatorChar;
+                      var rel = new Uri(relativeTo).MakeRelativeUri(new Uri(path)).ToString();
+                      return Uri.UnescapeDataString(rel).Replace('/', Path.DirectorySeparatorChar);
+                  }
+
+                  public static Task<string> ReadAllTextAsync(string path, CancellationToken ct = default)
+                      => Task.Run(() => System.IO.File.ReadAllText(path), ct);
+                  public static Task<string> ReadAllTextAsync(string path, Encoding enc, CancellationToken ct = default)
+                      => Task.Run(() => System.IO.File.ReadAllText(path, enc), ct);
+                  public static Task WriteAllTextAsync(string path, string contents, CancellationToken ct = default)
+                      => Task.Run(() => System.IO.File.WriteAllText(path, contents), ct);
+                  public static Task WriteAllTextAsync(string path, string contents, Encoding enc, CancellationToken ct = default)
+                      => Task.Run(() => System.IO.File.WriteAllText(path, contents, enc), ct);
+                  public static Task<byte[]> ReadAllBytesAsync(string path, CancellationToken ct = default)
+                      => Task.Run(() => System.IO.File.ReadAllBytes(path), ct);
+                  public static Task WriteAllBytesAsync(string path, byte[] bytes, CancellationToken ct = default)
+                      => Task.Run(() => System.IO.File.WriteAllBytes(path, bytes), ct);
+
+                  // ---- extension-method shims (work without patching call sites) ----
+                  public static Task WaitForExitAsync(this Process p, CancellationToken ct = default)
+                  {
+                      try
+                      {
+                          if (p.HasExited) return Task.CompletedTask;
+                          var tcs = new TaskCompletionSource<bool>();
+                          p.EnableRaisingEvents = true;
+                          p.Exited += (s, e) => tcs.TrySetResult(true);
+                          if (p.HasExited) tcs.TrySetResult(true);
+                          if (ct.CanBeCanceled) ct.Register(() => tcs.TrySetCanceled());
+                          return tcs.Task;
+                      }
+                      catch
+                      {
+                          return Task.Run(() => p.WaitForExit(), ct);
+                      }
+                  }
+
+                  public static void Kill(this Process p, bool entireProcessTree)
+                  {
+                      if (entireProcessTree)
+                      {
+                          try
+                          {
+                              Process.Start(new ProcessStartInfo("taskkill", "/PID " + p.Id + " /T /F")
+                              { CreateNoWindow = true, UseShellExecute = false })?.WaitForExit();
+                              return;
+                          }
+                          catch { }
+                      }
+                      p.Kill();
+                  }
+
+                  public static void ReadExactly(this Stream s, byte[] buffer, int offset, int count)
+                  {
+                      int read = 0;
+                      while (read < count)
+                      {
+                          int n = s.Read(buffer, offset + read, count - read);
+                          if (n <= 0) throw new EndOfStreamException();
+                          read += n;
+                      }
+                  }
+
+                  public static bool TryAdd<TK, TV>(this IDictionary<TK, TV> d, TK key, TV value)
+                  {
+                      if (d.ContainsKey(key)) return false;
+                      d.Add(key, value);
+                      return true;
+                  }
+
+                  public static void Deconstruct<TK, TV>(this KeyValuePair<TK, TV> kv, out TK key, out TV value)
+                  {
+                      key = kv.Key;
+                      value = kv.Value;
+                  }
+
+                  public static string[] Split(this string s, char sep, StringSplitOptions options)
+                      => s.Split(new[] { sep }, options);
+
+                  public static bool Contains(this string s, string value, StringComparison cmp)
+                      => s.IndexOf(value, cmp) >= 0;
+
+                  public static string Replace(this string s, string oldValue, string newValue, StringComparison cmp)
+                  {
+                      if (string.IsNullOrEmpty(oldValue)) return s;
+                      var sb = new StringBuilder();
+                      int prev = 0, idx;
+                      while ((idx = s.IndexOf(oldValue, prev, cmp)) >= 0)
+                      {
+                          sb.Append(s, prev, idx - prev).Append(newValue);
+                          prev = idx + oldValue.Length;
+                      }
+                      return sb.Append(s, prev, s.Length - prev).ToString();
+                  }
+
+                  public static bool StartsWith(this string s, char c) => s.Length > 0 && s[0] == c;
+                  public static bool EndsWith(this string s, char c) => s.Length > 0 && s[s.Length - 1] == c;
+              }
+          }
+          '@
+          [IO.File]::WriteAllText('src/SA-Mod-Manager/Net48Compat.cs', $compat, $utf8)
+
+      - name: Build
+        shell: pwsh
+        run: |
+          dotnet build src/SA-Mod-Manager/SAModManager.csproj -c Release -v:m 2>&1 | Tee-Object -FilePath build.log
+          $code = $LASTEXITCODE
+
+          # Short error list for the run summary (easy to read on a phone)
+          $errs = Select-String -Path build.log -Pattern ': error ' | ForEach-Object { $_.Line.Trim() } | Sort-Object -Unique | Select-Object -First 80
+          "### Build exit code: $code" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          if ($errs) {
+            '```' | Out-File $env:GITHUB_STEP_SUMMARY -Append
+            $errs | Out-File $env:GITHUB_STEP_SUMMARY -Append
+            '```' | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          }
+          exit $code
+
+      - name: Upload build
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SAModManager-net48
+          path: src/bin/Release/net48/**
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
